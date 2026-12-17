@@ -7,7 +7,6 @@ network with [`python-onvif-zeep`](https://github.com/FalkTannhaeuser/python-onv
 
 | Host | Status | Device |
 |---|---|---|
-| `192.168.55.79` | often offline | (drone DVR — not currently responding) |
 | `192.168.55.85` | online | IPCNet "Network Digital Video" |
 
 > Note: `dvr_scan_*.txt` labels these as "D-Link DCS-932L", but ONVIF reports
@@ -35,18 +34,32 @@ network with [`python-onvif-zeep`](https://github.com/FalkTannhaeuser/python-onv
 | Capabilities | Analytics, Events, Imaging, Media, PTZ |
 | Time | NTP, TZ CST-8 |
 
-## Current stream settings
+## Stream settings
 
-| Profile | Encoder token | Encoding | Resolution | FPS | Bitrate | GOP |
+Two encoder configs are exposed, addressed by their **encoder token**
+(`V_ENC_000` / `V_ENC_001`), not the profile token — querying with a profile
+token silently returns `V_ENC_000`'s config.
+
+| Profile | Encoder token | Encoding | Resolution | FPS | GOP | Bitrate |
 |---|---|---|---|---|---|---|
-| `PROFILE_000` (main) | `V_ENC_000` | H264 (Baseline) | 720×576 | 25 | **1000 kbps** | 60 |
-| `PROFILE_001` (sub) | `V_ENC_001` | H264 (Baseline) | 640×480 | 15 | **184 kbps** | 60 |
+| `PROFILE_000` (main) | `V_ENC_000` | H264 (Baseline) | 720×576 | 25 | 1 | 2000 kbps |
+| `PROFILE_001` (sub) | `V_ENC_001` | H264 (Baseline) | 640×480 | 25 | 1 | 800 kbps |
 
-> Bitrate was halved from the factory values (2000 → 1000, 368 → 184) via ONVIF
-> `SetVideoEncoderConfiguration` with `ForcePersistence=True`, so the change is
-> saved to flash and survives reboot.
+The encoders have been pushed to minimum-latency settings and persisted
+(`ForcePersistence=True`, so they survive reboot):
+
+- **`onvif_set_bitrate.py`** first halved the factory bitrates
+  (main 2000 → 1000, sub 368 → 184 kbps).
+- **`onvif_set_fastest.py`** then set **GOP = 1** (every frame is a keyframe),
+  raised the sub stream to **25 fps**, and raised the bitrate limits to
+  **2000 / 800 kbps** so all-intra frames don't starve.
 
 Audio is fixed at **G711 / 64 kbps / 8 kHz** (only option advertised).
+
+> ⚠️ **Codec discrepancy:** ONVIF reports **H.264 (Baseline)** and no H.265, but
+> `watch_live_gstreamer.sh` is currently wired for **H.265** (its pipeline uses
+> `rtph265depay ! avdec_h265`). Verify against a live stream — the GStreamer
+> viewer may need `rtph264depay ! avdec_h264` instead.
 
 ### RTSP stream URLs
 
@@ -60,6 +73,7 @@ Audio is fixed at **G711 / 64 kbps / 8 kHz** (only option advertised).
 Supported for H264 (Baseline only) and JPEG:
 
 - **Resolution:** `720×576`, `640×480`, `352×288`
+  (⚠️ the camera advertises `352×288` but rejects `SetVideoEncoderConfiguration` for it)
 - **Frame rate:** `1–25` fps
 - **GOP length (GovLength):** `1–400`
 - **Encoding interval:** `1–40`
@@ -67,37 +81,78 @@ Supported for H264 (Baseline only) and JPEG:
 - **Bitrate limit:** settable via `RateControl.BitrateLimit` (camera does not
   advertise a range — set and verify).
 
-> ⚠️ Encoder configs are addressed by their **encoder token** (`V_ENC_000` /
-> `V_ENC_001`), not the profile token. Querying `GetVideoEncoderConfiguration`
-> with a profile token silently returns `V_ENC_000`'s config.
-
 No H.265 or other codecs — H264 Baseline only.
 
 ## Tooling
 
+The Python tools need `onvif-zeep`, which lives in the project venv
+(`.onvif-venv/`). Run them with `.onvif-venv/bin/python` (or execute
+`onvif_cam_params.py` directly — it re-execs itself under the venv when needed).
+
+Dependencies are pinned in `requirements.txt`. To (re)create the venv:
+
+```bash
+python3 -m venv .onvif-venv
+.onvif-venv/bin/pip install -r requirements.txt
+```
+
 ### `onvif_probe.py`
 
-Query device info, capabilities, media profiles, stream URIs and network.
+Read-only device query: identity, capabilities, media profiles, stream URIs
+and network.
 
 ```bash
 .onvif-venv/bin/python onvif_probe.py 192.168.55.85 8999 admin admin
 ```
 
-The local venv (`.onvif-venv/`) contains `onvif-zeep`. To recreate it:
+### `onvif_cam_params.py`
+
+Read-only dump of **every** adjustable parameter and its allowed
+range/choices (video/audio encoders, imaging, PTZ, network, NTP). It never
+sends a `Set*` request, so it is safe to run against a live camera.
 
 ```bash
-python3 -m venv .onvif-venv
-.onvif-venv/bin/pip install onvif-zeep
+.onvif-venv/bin/python onvif_cam_params.py 192.168.55.85 8999 admin admin
 ```
 
 ### `onvif_set_bitrate.py`
 
-Set video bitrate per encoder config and persist it.
+Halve the video bitrate per encoder config and persist it.
 
 ```bash
 .onvif-venv/bin/python onvif_set_bitrate.py 192.168.55.85 8999 admin admin
 ```
 
-### `simple_dvr.sh` / `view_dvr.sh`
+### `onvif_set_fastest.py`
 
-Existing network scanner and ffplay viewer for the RTSP stream.
+Push both encoders to minimum-latency settings (GOP 1, sub → 25 fps, raised
+bitrate limits) and persist them.
+
+```bash
+.onvif-venv/bin/python onvif_set_fastest.py 192.168.55.85 8999 admin admin
+```
+
+### `watch_live.sh` (mpv / ffplay)
+
+Low-latency live view over RTSP, preferring `mpv` (falls back to `ffplay`).
+Streams are defined in `watch_live.conf`.
+
+```bash
+./watch_live.sh                  # default stream, with audio
+./watch_live.sh --sub            # sub stream (lower bandwidth)
+./watch_live.sh --stream main    # select a stream by name
+./watch_live.sh --mute           # video only
+./watch_live.sh --list           # list configured streams
+./watch_live.sh --url rtsp://192.168.55.85:554/av0_1
+```
+
+### `watch_live_gstreamer.sh` (GStreamer)
+
+Same interface, but uses `gst-launch-1.0` for the lowest possible latency.
+Requires the GStreamer tools and codec plugins (see the script header).
+
+### `watch_live.conf`
+
+Stream definitions shared by both viewer scripts: host/port, default stream
+and a `name|path|description` table. Defaults to the **sub** stream for
+lowest latency.

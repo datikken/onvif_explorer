@@ -1,6 +1,0 @@
-host=192.168.55.79
-device=D-Link DCS-932L IP camera
-open_ports=21 23 554 8999 51238
-http_ports=
-rtsp_port=554
-stream_url=rtsp://192.168.55.79:554/live
