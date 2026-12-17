@@ -10,12 +10,17 @@ live camera. It prints, for each tunable:
   * the allowed range or choices (when the camera advertises them).
 
 Usage:
-  .onvif-venv/bin/python onvif_cam_params.py [host] [port] [user] [passwd]
+  .onvif-venv/bin/python onvif_cam_params.py [host] [port] [user] [passwd] [--codec CODEC]
   ./onvif_cam_params.py                          # re-execs under the venv
+
+  --codec CODEC   only show video encoders whose current Encoding matches
+                  CODEC (case-insensitive: H264 / JPEG / MPEG4). Repeatable.
+                  e.g. --codec h264, --codec jpeg, --codec h.265
 
 Default host comes from the HOST variable in watch_live.conf;
 port/user/passwd default to 8999 admin admin.
 """
+import argparse
 import os
 import sys
 
@@ -34,12 +39,43 @@ from onvif import ONVIFCamera
 
 from cam_conf import conf_host
 
-host = sys.argv[1] if len(sys.argv) > 1 else conf_host()
+
+CODEC_ALIASES = {
+    "MJPEG": "JPEG",      # Motion-JPEG is JPEG over RTP, not a separate ONVIF codec
+    "MJPG": "JPEG",
+    "MOTIONJPEG": "JPEG",
+    "HEVC": "H265",
+    "AVC": "H264",
+}
+
+
+def norm_codec(name):
+    """Normalise a codec name to an ONVIF Encoding token.
+
+    'H.264' -> 'H264', 'h265'/'hevc' -> 'H265', 'mjpeg' -> 'JPEG'.
+    """
+    n = "".join(ch for ch in name.upper() if ch.isalnum())
+    return CODEC_ALIASES.get(n, n)
+
+
+parser = argparse.ArgumentParser(
+    description="List every adjustable camera parameter and its allowed range/choices.")
+parser.add_argument("host", nargs="?", default=None,
+                    help="camera host (default: HOST from watch_live.conf)")
+parser.add_argument("port", nargs="?", type=int, default=8999)
+parser.add_argument("user", nargs="?", default="admin")
+parser.add_argument("passwd", nargs="?", default="admin")
+parser.add_argument("--codec", action="append", default=None, metavar="CODEC",
+                    help="only show video encoders using this codec (H264/JPEG/MPEG4); repeatable")
+args = parser.parse_args()
+
+host = args.host or conf_host()
 if not host:
     sys.exit("ERROR: no host given; set HOST in watch_live.conf or pass it as an argument")
-port = int(sys.argv[2]) if len(sys.argv) > 2 else 8999
-user = sys.argv[3] if len(sys.argv) > 3 else "admin"
-passwd = sys.argv[4] if len(sys.argv) > 4 else "admin"
+port = args.port
+user = args.user
+passwd = args.passwd
+codecs_wanted = {norm_codec(c) for c in args.codec} if args.codec else None
 
 
 # --------------------------------------------------------------------------
@@ -64,8 +100,8 @@ def fmt(v):
 
 
 def codec_block(opts, encoding):
-    """Return the per-codec options block (H264/JPEG/MPEG4) for an encoding."""
-    if encoding in ("JPEG", "MPEG4", "H264"):
+    """Return the per-codec options block (H264/JPEG/MPEG4/H265) for an encoding."""
+    if encoding in ("JPEG", "MPEG4", "H264", "H265"):
         return getattr(opts, encoding, None)
     return None
 
@@ -97,19 +133,27 @@ except Exception as ex:
     encs = []
     print(f"  GetVideoEncoderConfigurations failed: {ex}")
 
-for e in encs:
-    opts = None
-    try:
-        opts = media.GetVideoEncoderConfigurationOptions({"ConfigurationToken": e.token})
-    except Exception as ex:
-        print(f"\n  {e.token}: options unavailable ({ex})")
 
-    # codecs the camera can encode with (non-None options block)
-    codecs = [n for n in ("JPEG", "MPEG4", "H264")
-              if opts is not None and getattr(opts, n, None) is not None]
-    blk = codec_block(opts, e.Encoding) if opts is not None else None
+def dump_video_encoder(e, opts, codecs, focus):
+    """Print one video encoder, with per-codec detail for `focus`.
 
-    # resolution choices
+    When `focus` is not the encoder's active Encoding, only the advertised
+    options for that codec are shown (resolutions / ranges) — there is no
+    active configuration to report for a codec the camera isn't using.
+    """
+    blk = codec_block(opts, focus) if opts is not None else None
+
+    if focus != e.Encoding:
+        print(f"\n  {e.token}  ({e.Name})")
+        print(f"    Encoding           {focus}  [advertised; NOT active (currently {e.Encoding})]")
+        print(f"    Supported          {', '.join(codecs) or '-'}")
+        res = sorted({f"{r.Width}x{r.Height}"
+                      for r in (getattr(blk, "ResolutionsAvailable", None) or [])})
+        print(f"    Resolutions        {', '.join(res) or '-'}")
+        print(f"    Frame rate range   {rng(getattr(blk, 'FrameRateRange', None))}")
+        print(f"    Encoding interval  {rng(getattr(blk, 'EncodingIntervalRange', None))}")
+        return
+
     res_choices = set()
     for c in codecs:
         block = getattr(opts, c, None)
@@ -137,6 +181,55 @@ for e in encs:
         prof = getattr(e.H264, "H264Profile", None) if e.H264 is not None else None
         print(f"    H264 profile       {prof}"
               f"  [choices: {', '.join(blk.H264ProfilesSupported)}]")
+
+
+# Fetch options once per encoder, then decide which codec to focus on.
+rows = []
+for e in encs:
+    opts = None
+    try:
+        opts = media.GetVideoEncoderConfigurationOptions({"ConfigurationToken": e.token})
+    except Exception as ex:
+        print(f"\n  {e.token}: options unavailable ({ex})")
+
+    codecs = [n for n in ("JPEG", "MPEG4", "H264", "H265")
+              if opts is not None and getattr(opts, n, None) is not None]
+
+    if codecs_wanted:
+        # Prefer the active encoding when it matches; otherwise fall back to an
+        # advertised codec that matches the request (so --codec jpeg still
+        # dumps the JPEG option block even though no encoder is using it).
+        if norm_codec(e.Encoding) in codecs_wanted:
+            focus = e.Encoding
+        else:
+            focus = next((c for c in codecs if norm_codec(c) in codecs_wanted), None)
+            if focus is None:
+                continue
+    else:
+        focus = e.Encoding
+
+    rows.append((e, opts, codecs, focus))
+
+if codecs_wanted and not rows:
+    active = sorted({e.Encoding for e in encs})
+    advertised = set()
+    for e in encs:
+        try:
+            o = media.GetVideoEncoderConfigurationOptions({"ConfigurationToken": e.token})
+        except Exception:
+            o = None
+        for n in ("JPEG", "MPEG4", "H264", "H265"):
+            if o is not None and getattr(o, n, None) is not None:
+                advertised.add(n)
+    sys.exit(
+        f"ERROR: camera does not advertise codec "
+        f"{', '.join(args.codec)} (ONVIF: {', '.join(sorted(codecs_wanted))}).\n"
+        f"  Active encodings:  {', '.join(active) or '-'}\n"
+        f"  Advertised codecs: {', '.join(sorted(advertised)) or '-'}"
+    )
+
+for e, opts, codecs, focus in rows:
+    dump_video_encoder(e, opts, codecs, focus)
 
 # --------------------------------------------------------------------------
 # Audio encoder

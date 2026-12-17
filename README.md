@@ -130,7 +130,18 @@ a `Set*`, so it's the tool to run before changing anything.
 
 ```bash
 ./onvif_cam_params.py                          # re-execs under the venv
+./onvif_cam_params.py --codec h264            # video encoders only, H.264
+./onvif_cam_params.py --codec mjpeg           # -> ONVIF "JPEG" (alias)
+./onvif_cam_params.py --codec hevc            # -> ONVIF "H265" (alias)
 ```
+
+`--codec CODEC` (repeatable, case-insensitive) selects which codec to report
+on. Common names are mapped to ONVIF tokens (`mjpeg`→`JPEG`, `hevc`→`H265`,
+`avc`→`H264`). If the codec is the encoder's active Encoding, the full current
+config is shown; if it is only **advertised** (not active), the advertised
+options (resolutions / frame-rate range) are shown instead; if it is not
+advertised at all, it exits non-zero and lists the active and advertised
+codecs.
 
 ### Setters (change the camera — verify after running)
 
@@ -226,3 +237,4 @@ script re-execs itself under the project venv when run directly, so
 python3 -m venv .onvif-venv
 .onvif-venv/bin/pip install -r requirements.txt
 ```
+.onvif-venv/bin/python onvif_cam_params.py --codec mjpeg
