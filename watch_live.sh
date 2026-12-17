@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# watch_live.sh — launch a live view of the LAN IP camera (192.168.55.85).
+# watch_live.sh — launch a live view of the LAN IP camera (192.168.7.53).
 #
 #   Uses mpv (falls back to ffplay). The camera serves HEVC/H.265 video plus
 #   G.711 A-law audio over RTSP. Stream definitions live in watch_live.conf
@@ -13,8 +13,8 @@
 #   ./watch_live.sh --list           # list configured streams
 #   ./watch_live.sh --mute           # video only, no audio
 #   ./watch_live.sh --config FILE    # use a different config file
-#   ./watch_live.sh -H 192.168.55.85
-#   ./watch_live.sh --url rtsp://192.168.55.85:554/av0_1
+#   ./watch_live.sh -H 192.168.7.53
+#   ./watch_live.sh --url rtsp://192.168.7.53:554/av0_1
 #
 # mpv keys:
 #   q / ESC        quit          f        fullscreen
@@ -26,7 +26,7 @@ set -u
 # ---------------------------------------------------------------------------
 # defaults (watch_live.conf overrides these)
 # ---------------------------------------------------------------------------
-HOST="192.168.55.85"
+HOST="192.168.7.53"
 PORT="554"
 DEFAULT_STREAM="main"
 STREAMS=(
@@ -145,7 +145,7 @@ if command -v mpv >/dev/null 2>&1; then
 elif command -v ffplay >/dev/null 2>&1; then
   FF_ARGS=(
     -hide_banner
-    -rtsp_transport tcp
+    -rtsp_transport udp
     -fflags +nobuffer+genpts
     -flags low_delay
     -use_wallclock_as_timestamps 1

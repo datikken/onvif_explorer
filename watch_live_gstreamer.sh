@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# watch_live.sh — launch a live view of the LAN IP camera (192.168.55.85).
+# watch_live.sh — launch a live view of the LAN IP camera (host from watch_live.conf).
 #
 #   Uses GStreamer (gst-launch-1.0) for the lowest possible latency. The camera
 #   serves HEVC/H.265 video plus G.711 A-law audio over RTSP. Stream definitions
@@ -13,8 +13,8 @@
 #   ./watch_live.sh --list           # list configured streams
 #   ./watch_live.sh --mute           # video only, no audio
 #   ./watch_live.sh --config FILE    # use a different config file
-#   ./watch_live.sh -H 192.168.55.85
-#   ./watch_live.sh --url rtsp://192.168.55.85:554/av0_1
+#   ./watch_live.sh -H <camera-ip>   # override the host from watch_live.conf
+#   ./watch_live.sh --url rtsp://<camera-ip>:554/av0_1
 #
 # GStreamer (gst-launch-1.0) is required. Install it via your package manager
 # (e.g., `sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-good
@@ -25,7 +25,7 @@ set -u
 # ---------------------------------------------------------------------------
 # defaults (watch_live.conf overrides these)
 # ---------------------------------------------------------------------------
-HOST="192.168.55.85"
+HOST=""
 PORT="554"
 DEFAULT_STREAM="main"
 STREAMS=(
@@ -46,7 +46,32 @@ usage() {
 }
 
 # ---------------------------------------------------------------------------
-# argument parsing
+# load config: --config FILE, else watch_live.conf next to the script.
+# Sourced before argument parsing so the config supplies the defaults
+# (HOST, PORT, STREAMS) and command-line options can override them.
+# ---------------------------------------------------------------------------
+# find a --config option in the args first (it must be known before sourcing)
+i=1
+while [ "$i" -le "$#" ]; do
+  if [ "${!i}" = "--config" ]; then
+    j=$((i + 1))
+    CONFIG_FILE="${!j}"
+    break
+  fi
+  i=$((i + 1))
+done
+
+if [ -z "$CONFIG_FILE" ]; then
+  [ -f "$SCRIPT_DIR/watch_live.conf" ] && CONFIG_FILE="$SCRIPT_DIR/watch_live.conf"
+fi
+
+if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$CONFIG_FILE"
+fi
+
+# ---------------------------------------------------------------------------
+# argument parsing (command-line options override the config)
 # ---------------------------------------------------------------------------
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,16 +89,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# ---------------------------------------------------------------------------
-# load config: --config FILE, else watch_live.conf next to the script
-# ---------------------------------------------------------------------------
-if [ -z "$CONFIG_FILE" ]; then
-  [ -f "$SCRIPT_DIR/watch_live.conf" ] && CONFIG_FILE="$SCRIPT_DIR/watch_live.conf"
-fi
-
-if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
-  # shellcheck source=/dev/null
-  . "$CONFIG_FILE"
+if [ -z "$HOST" ]; then
+  echo "error: HOST not set; add HOST=... to watch_live.conf or pass -H <ip>" >&2
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------

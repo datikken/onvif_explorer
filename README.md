@@ -1,141 +1,106 @@
-# IP Camera / DVR — ONVIF Notes
+# IP Camera — Live View & ONVIF Control
 
-Tools and notes for probing and controlling the IP camera on the local
-network with [`python-onvif-zeep`](https://github.com/FalkTannhaeuser/python-onvif-zeep).
+A small toolkit for viewing and controlling a cheap network IP camera (an
+IPCNet "Network Digital Video" DVR/camera) over **RTSP** and **ONVIF**.
 
-## Cameras on the network
+The whole point is one thing: **get the lowest-latency live video this camera
+can produce**, and be able to tune its encoder (resolution, frame rate, GOP,
+quality) remotely — while working around the camera's quirks along the way.
 
-| Host | Status | Device |
+## Why this exists
+
+Cheap IP cameras are usually tuned for storage, not for live viewing: they use
+long GOPs, high latency, and defaults that add seconds of delay. For a
+drone-cam / FPV-style feed you want the opposite — frames arriving as fast as
+possible, even if that costs bandwidth.
+
+This camera also turned out to have several undocumented behaviours:
+
+- it **ignores** the ONVIF `BitrateLimit` field (bitrate is derived, not settable),
+- it reports **H.264** over ONVIF but is often mis-labelled **H.265** elsewhere,
+- it has **no ONVIF auth** (open to anyone on the LAN),
+- some settings **don't survive a reboot** despite `ForcePersistence=True`.
+
+This repo is the result of reverse-engineering those behaviours: read-only
+inspectors to discover what the camera can do, scripts to push the encoder into
+low-latency mode, and low-latency viewers to watch it.
+
+## What's in the box
+
+| Tool | Type | What it does |
 |---|---|---|
-| `192.168.55.85` | online | IPCNet "Network Digital Video" |
+| `watch_live.sh` | viewer | Live RTSP view via **mpv** (falls back to ffplay), low-latency |
+| `watch_live_gstreamer.sh` | viewer | Live RTSP view via **GStreamer** (lowest latency) |
+| `onvif_probe.py` | read-only | Device identity, capabilities, profiles, stream URIs, network |
+| `onvif_cam_params.py` | read-only | Dump **every** adjustable parameter and its allowed range |
+| `onvif_set_fastest.py` | setter | Push encoders to **minimum latency** (GOP=1 all-intra) |
+| `onvif_set_bitrate.py` | setter | Tune bitrate via the knobs that actually work (**Quality / GOP**) |
+| `watch_live.conf` | config | Single source of truth: host, port, stream table |
+| `cam_conf.py` | helper | Shared `HOST` reader used by all Python tools |
 
-> Note: `dvr_scan_*.txt` labels these as "D-Link DCS-932L", but ONVIF reports
-> the live device as a generic **IPCNet "Network Digital Video"** — the D-Link
-> identity is a false positive (misleading banner / MAC OUI).
-
-## ONVIF connection
-
-- **Device service:** `http://192.168.55.85:8999/onvif/device_service`
-- **Port:** `8999` (not the usual 80)
-- **Credentials:** `admin` / `admin`
-- **⚠️ Auth is NOT enforced** — the camera accepts any password (tested with a
-  bogus password; identical results). The ONVIF interface is open to anyone on
-  the LAN.
-
-### Device identity (GetDeviceInformation)
-
-| Field | Value |
-|---|---|
-| Manufacturer | IPCNet |
-| Model | Network Digital Video |
-| Firmware | 2606241552.043 |
-| Serial | SDVR0006HWNBUMH |
-| Hardware ID | 2.00 |
-| Capabilities | Analytics, Events, Imaging, Media, PTZ |
-| Time | NTP, TZ CST-8 |
-
-## Stream settings
-
-Two encoder configs are exposed, addressed by their **encoder token**
-(`V_ENC_000` / `V_ENC_001`), not the profile token — querying with a profile
-token silently returns `V_ENC_000`'s config.
-
-| Profile | Encoder token | Encoding | Resolution | FPS | GOP | Bitrate |
-|---|---|---|---|---|---|---|
-| `PROFILE_000` (main) | `V_ENC_000` | H264 (Baseline) | 720×576 | 25 | 1 | 2000 kbps |
-| `PROFILE_001` (sub) | `V_ENC_001` | H264 (Baseline) | 640×480 | 25 | 1 | 800 kbps |
-
-The encoders have been pushed to minimum-latency settings and persisted
-(`ForcePersistence=True`, so they survive reboot):
-
-- **`onvif_set_bitrate.py`** first halved the factory bitrates
-  (main 2000 → 1000, sub 368 → 184 kbps).
-- **`onvif_set_fastest.py`** then set **GOP = 1** (every frame is a keyframe),
-  raised the sub stream to **25 fps**, and raised the bitrate limits to
-  **2000 / 800 kbps** so all-intra frames don't starve.
-
-Audio is fixed at **G711 / 64 kbps / 8 kHz** (only option advertised).
-
-> ⚠️ **Codec discrepancy:** ONVIF reports **H.264 (Baseline)** and no H.265, but
-> `watch_live_gstreamer.sh` is currently wired for **H.265** (its pipeline uses
-> `rtph265depay ! avdec_h265`). Verify against a live stream — the GStreamer
-> viewer may need `rtph264depay ! avdec_h264` instead.
-
-### RTSP stream URLs
-
-| Profile | URL |
-|---|---|
-| `PROFILE_000` | `rtsp://192.168.55.85:554/av0_0` |
-| `PROFILE_001` | `rtsp://192.168.55.85:554/av0_1` |
-
-## Adjustable video settings (via ONVIF)
-
-Supported for H264 (Baseline only) and JPEG:
-
-- **Resolution:** `720×576`, `640×480`, `352×288`
-  (⚠️ the camera advertises `352×288` but rejects `SetVideoEncoderConfiguration` for it)
-- **Frame rate:** `1–25` fps
-- **GOP length (GovLength):** `1–400`
-- **Encoding interval:** `1–40`
-- **Quality:** `0–5`
-- **Bitrate limit:** settable via `RateControl.BitrateLimit` (camera does not
-  advertise a range — set and verify).
-
-No H.265 or other codecs — H264 Baseline only.
-
-## Tooling
-
-The Python tools need `onvif-zeep`, which lives in the project venv
-(`.onvif-venv/`). Run them with `.onvif-venv/bin/python` (or execute
-`onvif_cam_params.py` directly — it re-execs itself under the venv when needed).
-
-Dependencies are pinned in `requirements.txt`. To (re)create the venv:
+## Quick start
 
 ```bash
+# 0. (one-time) create the venv
 python3 -m venv .onvif-venv
 .onvif-venv/bin/pip install -r requirements.txt
+
+# 1. point everything at your camera — edit one line:
+#    watch_live.conf  ->  HOST="192.168.x.x"
+
+# 2. watch the live feed (low-latency)
+./watch_live.sh --list        # see configured streams
+./watch_live.sh               # play the default (sub) stream
+
+# 3. make it as low-latency as the camera allows
+./onvif_set_fastest.py
+
+# 4. see what else the camera can do (safe, read-only)
+./onvif_cam_params.py
+./onvif_probe.py
 ```
 
-### `onvif_probe.py`
+## The core idea: latency ↔ bitrate tradeoff
 
-Read-only device query: identity, capabilities, media profiles, stream URIs
-and network.
+The camera's *effective* bitrate is derived from a few encoder settings — you
+**cannot** set `BitrateLimit` directly (it accepts the request and ignores it).
+The knobs that matter are:
+
+| Knob | Range | Effect |
+|---|---|---|
+| **GovLength (GOP)** | 1–400 | `1` = every frame is a keyframe (all-intra) → **lowest latency, highest bitrate**. Larger values add inter-frame compression → **lower bitrate, more latency**. |
+| **Quality** | 0–5 | Quality-based rate control; exact bitrate mapping is vendor-specific. |
+| **Frame rate** | 1–25 | Higher fps = shorter per-frame latency, more bandwidth. |
+| **Resolution** | 720×576 / 640×480 | Smaller = less bandwidth, faster encode/decode. |
+
+So "fastest" and "smallest bitrate" pull in opposite directions. The default
+goal of this repo is **fastest** (GOP=1, all-intra); use `onvif_set_bitrate.py
+--gop 25` (or higher) when you need to trade latency for bandwidth.
+
+## Configuration
+
+Everything reads the camera address from one place:
 
 ```bash
-.onvif-venv/bin/python onvif_probe.py 192.168.55.85 8999 admin admin
+# watch_live.conf
+HOST="192.168.7.47"     # the only line you normally edit
+PORT="554"              # RTSP port
+DEFAULT_STREAM="sub"    # stream played when no --stream/--main/--sub is given
+STREAMS=(               # name | rtsp path | description
+  "main|av0_0|720x576 @ 25 fps - higher detail"
+  "sub|av0_1|640x480 @ 25 fps - lower bandwidth"
+)
 ```
 
-### `onvif_cam_params.py`
+- Shell scripts source this file; `-H`/`--host` overrides it per-run.
+- Python tools read its `HOST` via `cam_conf.py`; a `[host]` argument overrides it.
 
-Read-only dump of **every** adjustable parameter and its allowed
-range/choices (video/audio encoders, imaging, PTZ, network, NTP). It never
-sends a `Set*` request, so it is safe to run against a live camera.
+## Tools
 
-```bash
-.onvif-venv/bin/python onvif_cam_params.py 192.168.55.85 8999 admin admin
-```
+### Viewers
 
-### `onvif_set_bitrate.py`
-
-Halve the video bitrate per encoder config and persist it.
-
-```bash
-.onvif-venv/bin/python onvif_set_bitrate.py 192.168.55.85 8999 admin admin
-```
-
-### `onvif_set_fastest.py`
-
-Push both encoders to minimum-latency settings (GOP 1, sub → 25 fps, raised
-bitrate limits) and persist them.
-
-```bash
-.onvif-venv/bin/python onvif_set_fastest.py 192.168.55.85 8999 admin admin
-```
-
-### `watch_live.sh` (mpv / ffplay)
-
-Low-latency live view over RTSP, preferring `mpv` (falls back to `ffplay`).
-Streams are defined in `watch_live.conf`.
+**`watch_live.sh`** — mpv (fallback ffplay), tuned for low latency
+(`--cache=no`, no read-ahead, TCP RTSP, `--untimed`).
 
 ```bash
 ./watch_live.sh                  # default stream, with audio
@@ -143,16 +108,121 @@ Streams are defined in `watch_live.conf`.
 ./watch_live.sh --stream main    # select a stream by name
 ./watch_live.sh --mute           # video only
 ./watch_live.sh --list           # list configured streams
-./watch_live.sh --url rtsp://192.168.55.85:554/av0_1
+./watch_live.sh --url rtsp://<host>:554/av0_1   # override the whole URL
 ```
 
-### `watch_live_gstreamer.sh` (GStreamer)
+**`watch_live_gstreamer.sh`** — same interface, GStreamer backend for the
+lowest possible latency. Requires `gst-launch-1.0` + codec plugins (see header).
 
-Same interface, but uses `gst-launch-1.0` for the lowest possible latency.
-Requires the GStreamer tools and codec plugins (see the script header).
+### Read-only inspectors (safe to run anytime)
 
-### `watch_live.conf`
+**`onvif_probe.py`** — device identity, capabilities, media profiles, stream
+URIs, network interfaces.
 
-Stream definitions shared by both viewer scripts: host/port, default stream
-and a `name|path|description` table. Defaults to the **sub** stream for
-lowest latency.
+```bash
+.onvif-venv/bin/python onvif_probe.py          # host from watch_live.conf
+.onvif-venv/bin/python onvif_probe.py <host>   # override the host
+```
+
+**`onvif_cam_params.py`** — dumps every adjustable parameter and its allowed
+range/choices (video/audio encoders, imaging, PTZ, network, NTP). Never sends
+a `Set*`, so it's the tool to run before changing anything.
+
+```bash
+./onvif_cam_params.py                          # re-execs under the venv
+```
+
+### Setters (change the camera — verify after running)
+
+**`onvif_set_fastest.py`** — push both encoders to minimum-latency settings:
+GOP=1 (all-intra), sub stream to 25 fps, and high bitrate limits.
+
+```bash
+./onvif_set_fastest.py
+```
+
+**`onvif_set_bitrate.py`** — tune bitrate via the knobs that actually work. It
+sets the requested values and then re-reads to verify each one was applied
+(exits non-zero if the camera ignored a change).
+
+```bash
+./onvif_set_bitrate.py --show                # read-only: current settings
+./onvif_set_bitrate.py --gop 25              # larger GOP = lower bitrate, more latency
+./onvif_set_bitrate.py --gop 25 --quality 1  # combine GOP + Quality
+./onvif_set_bitrate.py --encoder V_ENC_001 --gop 25   # sub stream only
+```
+
+Options: `--quality N` (0–5), `--gop N` (1–400), `--bitrate N` (kept for
+completeness — this camera ignores it), `--encoder TOK` (repeatable),
+`--show` (read-only).
+
+## Camera facts & quirks (learned the hard way)
+
+**Device**
+
+| Field | Value |
+|---|---|
+| Manufacturer / Model | IPCNet / "Network Digital Video" |
+| Firmware | 2606241552.043 |
+| Serial | SDVR0006HWNBUMH |
+| Capabilities | Analytics, Events, Imaging, Media, PTZ |
+
+**ONVIF**
+
+- Device service: `http://<host>:8999/onvif/device_service` (port **8999**, not 80)
+- Credentials: `admin` / `admin`
+- ⚠️ **Auth is NOT enforced** — any password is accepted; the interface is open
+  to the LAN. Keep it off untrusted networks.
+
+**Video**
+
+- Codec: **H.264 Baseline only** — no H.265, no MPEG4 (JPEG also listed).
+- Resolutions: 720×576, 640×480, and 352×288 (⚠️ 352×288 is advertised but
+  **rejected** on write).
+- Frame rate 1–25, GOP 1–400, encoding interval 1–40, Quality 0–5.
+- **Bitrate is read-only/derived** — `RateControl.BitrateLimit` has no
+  advertised range and is silently ignored on write. Actual bitrate follows
+  Quality / GOP / fps / resolution.
+- Audio: fixed **G.711 A-law, 64 kbps, 8 kHz**.
+
+**Streams**
+
+| Profile | Encoder token | Resolution | URL |
+|---|---|---|---|
+| `PROFILE_000` (main) | `V_ENC_000` | 720×576 | `rtsp://<host>:554/av0_0` |
+| `PROFILE_001` (sub) | `V_ENC_001` | 640×480 | `rtsp://<host>:554/av0_1` |
+
+Address encoders by their **encoder token** (`V_ENC_000` / `V_ENC_001`), not
+the profile token — querying with a profile token silently returns
+`V_ENC_000`'s config.
+
+**Persistence**
+
+`SetVideoEncoderConfiguration(..., ForcePersistence=True)` is accepted, but
+persistence across reboot is **unreliable**: the sub stream has been observed
+reverting to factory settings (15 fps / GOP 60 / 368 kbps) after a reboot
+while the main stream kept its GOP=1. Re-run the setter after a reboot if the
+feed seems slow again.
+
+**Identification**
+
+`dvr_scan_*.txt` labels the device "D-Link DCS-932L", but ONVIF reports a
+generic IPCNet "Network Digital Video" — the D-Link identity is a false
+positive (misleading banner / MAC OUI).
+
+**Codec discrepancy**
+
+ONVIF reports **H.264 (Baseline)**, but `watch_live_gstreamer.sh` is currently
+wired for **H.265** (`rtph265depay ! avdec_h265`). Verify against a live stream
+— it may need `rtph264depay ! avdec_h264` instead.
+
+## Setup (venv)
+
+The Python tools need `python-onvif-zeep`, pinned in `requirements.txt`. Each
+script re-execs itself under the project venv when run directly, so
+`./onvif_*.py` just works after the one-time setup:
+
+```bash
+python3 -m venv .onvif-venv
+.onvif-venv/bin/pip install -r requirements.txt
+```

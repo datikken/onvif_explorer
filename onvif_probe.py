@@ -3,12 +3,30 @@
 onvif_probe.py — query an ONVIF camera with python-onvif-zeep.
 
 Usage:
-  .onvif-venv/bin/python onvif_probe.py <host> [port] [user] [passwd]
-"""
-import sys
-from onvif import ONVIFCamera
+  ./onvif_probe.py                                # re-execs under the venv
+  .onvif-venv/bin/python onvif_probe.py [host] [port] [user] [passwd]
 
-host = sys.argv[1] if len(sys.argv) > 1 else "192.168.55.85"
+Default host comes from the HOST variable in watch_live.conf.
+"""
+import os
+import sys
+
+# Re-exec under the project venv if onvif-zeep is not importable here
+# (the system python3 does not have it).
+try:
+    from onvif import ONVIFCamera
+except ImportError:
+    here = os.path.dirname(os.path.abspath(__file__))
+    venv_py = os.path.join(here, ".onvif-venv", "bin", "python")
+    if os.path.exists(venv_py) and os.path.abspath(venv_py) != sys.executable:
+        os.execv(venv_py, [venv_py, __file__] + sys.argv[1:])
+    sys.exit("ERROR: onvif-zeep not found; create .onvif-venv (see dvr/README.md)")
+
+from cam_conf import conf_host
+
+host = sys.argv[1] if len(sys.argv) > 1 else conf_host()
+if not host:
+    sys.exit("ERROR: no host given; set HOST in watch_live.conf or pass it as an argument")
 port = int(sys.argv[2]) if len(sys.argv) > 2 else 8999
 user = sys.argv[3] if len(sys.argv) > 3 else "admin"
 passwd = sys.argv[4] if len(sys.argv) > 4 else "admin"

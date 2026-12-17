@@ -13,7 +13,8 @@ Usage:
   .onvif-venv/bin/python onvif_cam_params.py [host] [port] [user] [passwd]
   ./onvif_cam_params.py                          # re-execs under the venv
 
-Defaults: 192.168.55.85 8999 admin admin
+Default host comes from the HOST variable in watch_live.conf;
+port/user/passwd default to 8999 admin admin.
 """
 import os
 import sys
@@ -31,7 +32,11 @@ except ImportError:
 
 from onvif import ONVIFCamera
 
-host = sys.argv[1] if len(sys.argv) > 1 else "192.168.55.85"
+from cam_conf import conf_host
+
+host = sys.argv[1] if len(sys.argv) > 1 else conf_host()
+if not host:
+    sys.exit("ERROR: no host given; set HOST in watch_live.conf or pass it as an argument")
 port = int(sys.argv[2]) if len(sys.argv) > 2 else 8999
 user = sys.argv[3] if len(sys.argv) > 3 else "admin"
 passwd = sys.argv[4] if len(sys.argv) > 4 else "admin"
